@@ -38,7 +38,7 @@ local SITES = {
     { "Standard Ebooks", "https://standardebooks.org/ebooks?query=%s",
         "https://standardebooks.org/ebooks", "Title or author",
         icon = "library", about = "Carefully made free ebooks" },
-    { "arXiv", "https://arxiv.org/search/?searchtype=all&query=%s", nil, "Title, author or topic",
+    { "arXiv", "https://arxiv.org/search/?searchtype=all&query=%s&size=25&order=", nil, "Title, author or topic",
         icon = "paper", about = "Research papers" },
     { "GitHub", "https://github.com/search?type=repositories&q=%s", nil, "Search repositories, or type owner/repo",
         icon = "code", about = "Repositories, files and releases" },

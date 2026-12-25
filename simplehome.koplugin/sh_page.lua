@@ -7,6 +7,8 @@ local socketutil = require("socketutil")
 local url = require("socket.url")
 local util = require("util")
 
+local unpackGzip = require("sh_gzip")
+
 local Page = {}
 
 local AGENT = "Mozilla/5.0 (X11; Linux armv7l; Kindle) Folio/0.2"
@@ -158,7 +160,7 @@ function Page.fetch(address, save_to, accept)
                 ["User-Agent"] = AGENT,
                 ["Accept"] = accept or "text/html,application/xhtml+xml,*/*;q=0.8",
                 ["Accept-Language"] = "en,vi;q=0.8",
-                ["Accept-Encoding"] = "identity",
+                ["Accept-Encoding"] = unpackGzip and not save_to and "gzip" or "identity",
                 ["Cookie"] = cookiesFor(jar, address),
             },
             -- Stop before the body when it is a book or something unreadable.
@@ -208,6 +210,10 @@ function Page.fetch(address, save_to, accept)
             end
             if unreadable(headers) then return { error = NOT_A_PAGE } end
             local body = table.concat(chunks)
+            if body:sub(1, 2) == "\31\139" then
+                body = unpackGzip and unpackGzip(body, MAX_PAGE)
+                if not body then return { error = NOT_A_PAGE } end
+            end
             if save_to then
                 local f = io.open(save_to, "rb")
                 body = f:read(MAX_PAGE) or ""
@@ -275,20 +281,23 @@ end
 
 -- HTML clean-up -------------------------------------------------------------
 
-local DROP = { "script", "style", "noscript", "svg", "iframe", "template", "head",
-    "button", "select", "video", "audio", "canvas", "object", "dialog" }
-local KEEP = {}
-for tag in ([[p div br hr h1 h2 h3 h4 h5 h6 ul ol li dl dt dd table tr td th thead tbody
-    blockquote pre code b strong i em u sub sup a span section article main header footer nav
-    figure figcaption cite small]]):gmatch("%w+") do
-    KEEP[tag] = true
+local function set(words)
+    local found = {}
+    for word in words:gmatch("%w+") do found[word] = true end
+    return found
 end
+
+local DROP = set("script style noscript svg iframe template head button select video audio canvas object dialog textarea")
+local FURNITURE = set("nav footer aside")
+local KEEP = set([[p div br hr h1 h2 h3 h4 h5 h6 ul ol li dl dt dd table tr td th thead tbody
+    blockquote pre code b strong i em u sub sup a span section article main header footer nav
+    figure figcaption cite small]])
 
 local function anyCase(word)
     return (word:gsub("%a", function(c) return "[" .. c:lower() .. c:upper() .. "]" end))
 end
 
-local function dropElement(html, tag, keep)
+local function dropElement(html, tag)
     local open, close = "<" .. anyCase(tag) .. "[%s>/]", "</" .. anyCase(tag) .. "%s*>"
     local out, position = {}, 1
     while true do
@@ -296,10 +305,7 @@ local function dropElement(html, tag, keep)
         if not from then break end
         table.insert(out, html:sub(position, from - 1))
         local _, to = html:find(close, from)
-        local opened = html:find(">", from, true)
-        if to and keep and keep(html:sub(from, to)) then
-            table.insert(out, html:sub(from, to))
-        elseif not to or (tag == "svg" and opened and html:sub(opened - 1, opened) == "/>") then
+        if not to then
             -- Never closed: skip just the tag.
             to = html:find(">", from, true) or #html
         end
@@ -318,27 +324,17 @@ local function visible(html)
     return #(html:gsub("<[^>]*>", ""):gsub("&%w+;", " "):gsub("%s+", ""))
 end
 
-local function attribute(rest, name)
+-- Patterns are built once: this runs for every link.
+local ATTRIBUTE = {}
+for _, name in ipairs({ "href", "alt" }) do
     local start = "%f[%w%-_:]" .. anyCase(name) .. "%s*=%s*"
-    return rest:match(start .. '"([^"]*)"') or rest:match(start .. "'([^']*)'") or rest:match(start .. "([^%s>\"']+)")
+    ATTRIBUTE[name] = { start .. '"([^"]*)"', start .. "'([^']*)'", start .. "([^%s>\"']+)" }
 end
-
--- Search boxes go, but some sites wrap the whole page in a form.
-local function longForm(form) return visible(form) > 1500 end
-local function pager(nav) return nav:find("paginat") or nav:find('rel="next"') end
-
--- Just the part worth reading, when the page says which part that is.
-local function mainPart(html)
-    local from = html:find("<[Mm][Aa][Ii][Nn][%s>]")
-    local to = from and select(2, html:find(".*</[Mm][Aa][Ii][Nn]%s*>"))
-    if to and to > from and visible(html:sub(from, to)) > 300 then return html:sub(from, to) end
-    local lean = dropElement(dropElement(dropElement(html, "nav", pager), "footer"), "aside")
-    local first = lean:find("<[Aa]rticle[%s>]")
-    if first and not lean:find("<[Aa]rticle[%s>]", first + 1) then
-        local _, last = lean:find("</[Aa]rticle%s*>", first)
-        if last and visible(lean:sub(first, last)) > 1500 then return lean:sub(first, last) end
+local function attribute(rest, name)
+    for _, pattern in ipairs(ATTRIBUTE[name]) do
+        local value = rest:match(pattern)
+        if value then return value end
     end
-    return visible(lean) > 200 and lean or html
 end
 
 local SOCIAL = { ["facebook.com"] = true, ["twitter.com"] = true, ["x.com"] = true, ["bsky.app"] = true,
@@ -356,55 +352,165 @@ end
 
 function Page.oldCopy(address) return "https://web.archive.org/web/2id_/" .. address end
 
+-- Where an element that starts just before `position` ends, counting nested ones.
+local function skipNested(lower, tag, position)
+    local depth, open, close = 1, "<" .. tag .. "%f[%s/>]", "</" .. tag .. "%s*>"
+    while true do
+        local _, stop = lower:find(close, position)
+        if not stop then return end
+        local inner, inner_stop = lower:find(open, position)
+        if inner and inner < stop then
+            depth, position = depth + 1, inner_stop + 1
+        else
+            depth, position = depth - 1, stop + 1
+            if depth == 0 then return position end
+        end
+    end
+end
+
+-- One pass over html[from..to]. Without `everything`, menus and footers go too.
+-- Returns light HTML, and how much text is in it.
+local function clean(html, lower, base, from, to, everything)
+    local out, n, text_size, size = {}, 0, 0, 0
+    local link, alt, linked  -- the open link: its place in `out`, a picture's name, has text
+    local pre = 0
+    local position = from
+    local function put(piece) n = n + 1 out[n] = piece size = size + #piece end
+    local function closeLink()
+        if linked then
+            put("</a>")
+        elseif alt then
+            put(alt .. "</a>")
+        else
+            for i = link, n do out[i] = "" end
+        end
+        link, alt, linked = nil, nil, nil
+    end
+    while position <= to do
+        local lt = html:find("<", position, true)
+        if not lt or lt > to then lt = to + 1 end
+        if lt > position then
+            local words = html:sub(position, lt - 1)
+            if pre == 0 then words = words:gsub("%s+", " ") end
+            if words == " " then
+                if out[n] ~= " " then put(words) end
+            else
+                put(words)
+                text_size = text_size + #words
+                linked = true
+            end
+        end
+        if lt > to then break end
+        if size > MAX_SHOWN then
+            if link then closeLink() end
+            put("<p><i>(page cut short)</i></p>")
+            break
+        end
+        local slash, tag, rest, after = html:match("^<(/?)(%a[%w:%-]*)([^>]*)>()", lt)
+        if not tag then
+            if html:sub(lt, lt + 3) == "<!--" then
+                local _, stop = html:find("-->", lt + 4, true)
+                after = (stop or to) + 1
+            elseif html:find("^<[!?/]", lt) then
+                after = (html:find(">", lt, true) or to) + 1
+            else
+                put("&lt;")
+                after = lt + 1
+            end
+            position = after
+        else
+            tag = tag:lower()
+            position = after
+            if slash == "/" then
+                if tag == "a" then
+                    if link then closeLink() end
+                elseif KEEP[tag] then
+                    if tag == "pre" and pre > 0 then pre = pre - 1 end
+                    -- An element that turned out empty goes away again.
+                    local last = n
+                    while last > 0 and (out[last] == " " or out[last] == "") do last = last - 1 end
+                    if out[last] == "<" .. tag .. ">" and tag ~= "td" and tag ~= "th" then
+                        out[last] = ""
+                    else
+                        put("</" .. tag .. ">")
+                    end
+                end
+            elseif DROP[tag] then
+                if rest:sub(-1) ~= "/" or tag ~= "svg" then
+                    local _, stop = lower:find("</" .. tag .. "%s*>", after)
+                    if stop then position = stop + 1 end
+                end
+            elseif tag == "form" then
+                -- Search boxes go, but some sites wrap the whole page in a form.
+                local start, stop = lower:find("</form%s*>", after)
+                if start and visible(html:sub(after, start - 1)) < 1500 then position = stop + 1 end
+            elseif rest:find("display:%s*none") then
+                if tag ~= "input" and tag ~= "img" then position = skipNested(lower, tag, after) or after end
+            elseif FURNITURE[tag] and not everything and (skipNested(lower, tag, after) or 0) > 0 then
+                local stop = skipNested(lower, tag, after)
+                -- "Next page" often lives in a menu of its own.
+                if not (rest:find("paginat") or lower:sub(after, stop):find('rel="next"', 1, true)) then
+                    position = stop
+                end
+            elseif tag == "img" then
+                -- What a picture shows, in case a link has nothing else in it.
+                local name = link and not alt and attribute(rest, "alt")
+                if name and name:find("%w") then alt = name:gsub("<", "&lt;") end
+            elseif tag == "br" or tag == "hr" then
+                put("<" .. tag .. "/>")
+            elseif tag == "a" then
+                if link then closeLink() end
+                local href = attribute(rest, "href")
+                if not href or href:find("^%s*#") or href:find("^%s*$") then
+                    -- "Skip to content", "Permalink" and the like.
+                    local _, stop = lower:find("^%s*skip to[^<]*</a>", after)
+                    if not stop then _, stop = lower:find("^%s*permalink%s*</a>", after) end
+                    if stop then position = stop + 1 end
+                else
+                    href = Page.clean(url.absolute(base, Page.clean(util.htmlEntitiesToUtf8(href))))
+                    -- Mail, phone and app links lead nowhere on a Kindle, and nobody shares from one.
+                    if href:find("^https?://") and not isSharing(href) then
+                        put('<a href="' .. Page.escape(href) .. '">')
+                        link, alt, linked = n, nil, nil
+                    end
+                end
+            elseif KEEP[tag] then
+                if tag == "pre" then pre = pre + 1 end
+                put("<" .. tag .. ">")
+            end
+        end
+    end
+    if link then closeLink() end
+    return table.concat(out), text_size
+end
+
 function Page.simplify(html, base)
     base = original(base)
+    local lower = html:lower()
     local title = html:match("<[Tt][Ii][Tt][Ll][Ee][^>]*>(.-)</[Tt]") or ""
     title = util.htmlEntitiesToUtf8(title):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
-    local declared = html:match("<[Bb][Aa][Ss][Ee]%s([^>]*)>")
-    declared = declared and attribute(declared, "href")
+    local declared = lower:match("<base%s()[^>]*>")
+    declared = declared and attribute(html:match("^[^>]*", declared), "href")
     if declared then base = url.absolute(base, util.htmlEntitiesToUtf8(declared)) end
-    html = html:gsub("<!%-%-.-%-%->", "")
-    for _, tag in ipairs(DROP) do html = dropElement(html, tag) end
-    html = dropElement(html, "form", longForm)
-    html = mainPart(html):gsub("[\1\2]", "")
-    html = html:gsub("<([/!?]?)([%w:]*)([^>]*)>", function(slash, tag, rest)
-        tag = tag:lower()
-        if tag == "img" then
-            -- Remember what a picture shows, in case a link has nothing else in it.
-            local alt = attribute(rest, "alt")
-            return alt and alt:find("%w") and "\1" .. alt:gsub("<", "&lt;") .. "\2" or ""
+
+    -- Just the part worth reading, when the page says which part that is.
+    local from = lower:find("<main%f[%s>]")
+    local to = from and select(2, lower:find("</main%s*>", from))
+    if to then
+        local result, size = clean(html, lower, base, from, to, true)
+        if size > 300 then return result, title end
+    end
+    from = lower:find("<article%f[%s>]")
+    if from and not lower:find("<article%f[%s>]", from + 1) then
+        to = select(2, lower:find("</article%s*>", from))
+        if to then
+            local result, size = clean(html, lower, base, from, to)
+            if size > 1500 then return result, title end
         end
-        if not KEEP[tag] or slash == "!" or slash == "?" then return "" end
-        if slash == "/" then return "</" .. tag .. ">" end
-        if tag == "br" or tag == "hr" then return "<" .. tag .. "/>" end
-        if tag ~= "a" then return "<" .. tag .. ">" end
-        local href = attribute(rest, "href")
-        if not href or href:match("^%s*#") or href:match("^%s*$") then return "<a>" end
-        href = Page.clean(url.absolute(base, Page.clean(util.htmlEntitiesToUtf8(href))))
-        -- Mail, phone and app links lead nowhere on a Kindle, and nobody shares from one.
-        if not href:match("^https?://") or isSharing(href) then return "<a>" end
-        return '<a href="' .. Page.escape(href) .. '">'
-    end)
-    html = html:gsub("<a>(.-)</a>", function(words)
-        return words:find("^%s*Skip to") and "" or words
-    end)
-    html = html:gsub('(<a href="[^"]*">)(.-)</a>', function(open, words)
-        local plain = words:gsub("\1[^\2]*\2", "")
-        if plain:gsub("<[^>]*>", ""):gsub("&nbsp;", ""):find("%S") then return open .. plain .. "</a>" end
-        local alt = words:match("\1([^\2]*)\2")
-        return alt and open .. alt .. "</a>" or ""
-    end)
-    html = html:gsub("\1[^\2]*\2", ""):gsub("[\1\2]", "")
-    for _ = 1, 3 do
-        html = html:gsub("<(%w+)>%s*</(%w+)>", function(a, b)
-            if a == b and a ~= "td" and a ~= "th" then return "" end
-        end)
     end
-    if #html > MAX_SHOWN then
-        html = html:sub(1, MAX_SHOWN):gsub("[\192-\255][\128-\191]*$", ""):gsub("<[^>]*$", ""):gsub("&[^;%s]*$", "")
-            .. "<p><i>(page cut short)</i></p>"
-    end
-    return html, title
+    local result, size = clean(html, lower, base, 1, #html)
+    if size > 200 then return result, title end
+    return (clean(html, lower, base, 1, #html, true)), title
 end
 
 -- GitHub --------------------------------------------------------------------
@@ -841,7 +947,6 @@ function Page.load(address)
         result = Page.fetch(address)
         if result.body then
             local body = result.body
-            if body:sub(1, 2) == "\31\139" then return { error = NOT_A_PAGE } end
             body = Page.toUtf8(body, result.charset)
             if result.mime:find("html") or result.mime:find("xml") then
                 result.html, result.title = Page.simplify(body, result.address)
