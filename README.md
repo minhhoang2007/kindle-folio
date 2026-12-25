@@ -19,23 +19,20 @@ A clean home screen for KOReader on Kindle, plus a small Mac app that sends book
 
 You need a jailbroken Kindle that can open `.sh` files from its library, and [KOReader](https://github.com/koreader/koreader/wiki/Installation-on-Kindle-devices) 2026.07. If the Kindle is not jailbroken yet, start with the [Kindle Modding guide](https://kindlemodding.org/jailbreaking/). This was written on an 11th generation Kindle (firmware 5.19) and has not been tried on others.
 
-On the Kindle:
+With a Mac (macOS 12 or newer):
 
-1. Open KOReader once to check that it works, then exit.
+1. Open KOReader on the Kindle once to check that it works, then exit.
 2. Download this repo (**Code > Download ZIP**) and unzip it.
 3. Connect the Kindle with a cable. It shows up as a drive.
-4. On a Mac, open `Install on Kindle.command`. If macOS blocks it, run `sh "Install on Kindle.command"` in Terminal. On other computers, copy the `simplehome.koplugin` folder into `koreader/plugins` and `simplehome.koplugin/boot/Folio.sh` into `documents`, then eject the Kindle.
-5. Open **Folio** from the library, like a book.
+4. Open `Install.command`. If macOS blocks it, type `sh ` in Terminal, drag the file in and press Return. It sets up the Mac app and the Kindle, and may ask to install Apple's command line tools first. If it does, open it again afterwards.
+5. On the Kindle, open **Folio** from the library, like a book.
+6. Put the Mac and the Kindle on the same Wi-Fi. Right-click a book in Finder, choose **Send to Kindle**, and tap **Allow** on the Kindle the first time.
+
+Without a Mac, do steps 1 to 3, then copy the `simplehome.koplugin` folder into `koreader/plugins` and `simplehome.koplugin/boot/Folio.sh` into `documents`. Eject the Kindle and open **Folio**.
 
 To start it with the Kindle, turn on **Settings > Open when the Kindle starts**.
 
-On the Mac (macOS 12 or newer), for sending books:
-
-1. Open `mac/install.command`. If macOS blocks it, run `sh mac/install.command` in Terminal. It may ask to install Apple's command line tools first.
-2. Put the Mac and the Kindle on the same Wi-Fi.
-3. Right-click a book in Finder and choose **Send to Kindle**, then tap **Allow** on the Kindle. This is only needed once.
-
-To update, connect the Kindle and do step 4 again. To remove it, turn off the start option, then delete `koreader/plugins/simplehome.koplugin` and `documents/Folio.sh`.
+To update, download the repo again and repeat steps 3 and 4. To remove it, turn off the start option, then delete `koreader/plugins/simplehome.koplugin` and `documents/Folio.sh` from the Kindle, and **Kindle Drop** from the Applications folder in your home folder.
 
 ## Use
 
