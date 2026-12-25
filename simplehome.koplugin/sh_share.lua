@@ -207,7 +207,7 @@ function Client:readLines()
         else
             local worked, problem = pcall(handler, self, request)
             if not worked then
-                require("logger").warn("Simple Home share:", problem)
+                require("logger").warn("Folio share:", problem)
                 self:refuse("Something went wrong on the Kindle")
             end
         end

@@ -1,4 +1,4 @@
-# Simple Home
+# Folio
 
 A clean home screen for KOReader on Kindle, plus a small Mac app that sends books to it.
 
@@ -25,8 +25,8 @@ On the Kindle:
 2. Download this repo (**Code > Download ZIP**) and unzip it.
 3. Connect the Kindle with a cable. It shows up as a drive.
 4. Copy the `simplehome.koplugin` folder into `koreader/plugins`.
-5. Copy `simplehome.koplugin/boot/Simple Home.sh` into `documents`.
-6. Eject the Kindle and unplug it. Open **Simple Home** from the library, like a book.
+5. Copy `simplehome.koplugin/boot/Folio.sh` into `documents`.
+6. Eject the Kindle and unplug it. Open **Folio** from the library, like a book.
 
 To start it with the Kindle, turn on **Settings > Open when the Kindle starts**.
 
@@ -36,15 +36,15 @@ On the Mac (macOS 12 or newer), for sending books:
 2. Put the Mac and the Kindle on the same Wi-Fi.
 3. Right-click a book in Finder and choose **Send to Kindle**, then tap **Allow** on the Kindle. This is only needed once.
 
-To update, copy the two items again, then choose **Settings > Exit to Kindle** and open Simple Home again. To remove it, turn off the start option, then delete `koreader/plugins/simplehome.koplugin` and `documents/Simple Home.sh`.
+To update, copy the two items again, then choose **Settings > Exit to Kindle** and open Folio again. To remove it, turn off the start option, then delete `koreader/plugins/simplehome.koplugin` and `documents/Folio.sh`.
 
 ## Use
 
-Right-click a book on the Mac and choose **Send to Kindle**. It arrives when the Kindle is awake with Simple Home open. Both have to be on the same Wi-Fi or phone hotspot.
+Right-click a book on the Mac and choose **Send to Kindle**. It arrives when the Kindle is awake with Folio open. Both have to be on the same Wi-Fi or phone hotspot.
 
 Tap the top left corner of a page to go back to the home screen, and the top right corner for reading options.
 
-Plug in the cable and tap **Connect to Mac** to open the Kindle as a drive. Simple Home comes back when you eject it or unplug it.
+Plug in the cable and tap **Connect to Mac** to open the Kindle as a drive. Folio comes back when you eject it or unplug it.
 
 To skip the start-up option once, restart the Kindle with the cable plugged into a computer.
 

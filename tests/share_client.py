@@ -1,4 +1,4 @@
-"""Talks to a running Simple Home over the network, the way the Mac app does.
+"""Talks to a running Folio over the network, the way the Mac app does.
 
     python3 tests/share_client.py HOST SIZE_MB
 """

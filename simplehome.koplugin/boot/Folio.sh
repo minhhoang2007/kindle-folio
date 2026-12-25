@@ -1,6 +1,6 @@
 #!/bin/sh
-# Name: Simple Home
-# Author: Simple Home
+# Name: Folio
+# Author: Folio
 # DontUseFBInk
 RUN=/mnt/us/koreader/plugins/simplehome.koplugin/boot/run.sh
 cp "$RUN" /tmp/simplehome-run.sh || exit 1

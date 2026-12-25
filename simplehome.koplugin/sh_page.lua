@@ -2,13 +2,14 @@
 
 local http = require("socket.http")
 local rapidjson = require("rapidjson")
+local socket = require("socket")
 local socketutil = require("socketutil")
 local url = require("socket.url")
 local util = require("util")
 
 local Page = {}
 
-local AGENT = "Mozilla/5.0 (X11; Linux armv7l; Kindle) SimpleHome/0.2"
+local AGENT = "Mozilla/5.0 (X11; Linux armv7l; Kindle) Folio/0.2"
 local MAX_PAGE = 3 * 1024 * 1024
 local MAX_SHOWN = 300 * 1024
 local MAX_REDIRECTS = 8
@@ -119,7 +120,7 @@ end
 -- `save_to` when given, and otherwise only announced through `book`.
 -- `retry` is set on errors that may go away by themselves.
 function Page.fetch(address, save_to, accept)
-    local jar, retried = {}, false
+    local jar, tries = {}, 0
     address = Page.clean(address)
     local hops = 0
     while hops < MAX_REDIRECTS do
@@ -178,11 +179,12 @@ function Page.fetch(address, save_to, accept)
         end
         if not ok or type(code) ~= "number" then
             if problem then return { error = problem } end
-            -- The first connection after Wi-Fi wakes up is often dropped.
-            if retried or tostring(code):find("certificate") or tostring(code):find("timeout") then
+            -- Right after Wi-Fi wakes up, addresses often cannot be looked up yet.
+            tries = tries + 1
+            if tries > 2 or tostring(code):find("certificate") or tostring(code):find("timeout") then
                 return { error = explain(code), retry = true, unreachable = not seen }
             end
-            retried = true
+            socket.sleep(tries)
         elseif code >= 300 and code < 400 and headers.location then
             keepCookies(jar, address, headers["set-cookie"])
             address = Page.clean(url.absolute(address, Page.clean(headers.location)))
@@ -215,7 +217,7 @@ function Page.fetch(address, save_to, accept)
             local forward = body:match('<[Mm][Ee][Tt][Aa][^>]-[Rr]efresh[^>]->')
             forward = forward and forward:match('[Uu][Rr][Ll]=%s*[\'"]?([^\'">]+)')
             forward = forward and Page.clean(url.absolute(address, util.htmlEntitiesToUtf8(forward)))
-            if forward and forward ~= address and (save_to or #body < 4000) then
+            if forward and forward ~= address and (save_to or #body < 4000 or Page.isBook(forward)) then
                 keepCookies(jar, address, headers["set-cookie"])
                 address = forward
                 hops = hops + 1
@@ -339,7 +341,23 @@ local function mainPart(html)
     return visible(lean) > 200 and lean or html
 end
 
+local SOCIAL = { ["facebook.com"] = true, ["twitter.com"] = true, ["x.com"] = true, ["bsky.app"] = true,
+    ["linkedin.com"] = true, ["pinterest.com"] = true, ["reddit.com"] = true, ["toot.kytta.dev"] = true,
+    ["t.me"] = true, ["api.whatsapp.com"] = true }
+local function isSharing(href)
+    return SOCIAL[Page.host(href)] and (href:find("[sS]hare") or href:find("/intent") or href:find("/submit")
+        or href:find("/pin/create") or href:find("[?&]text=")) and true or false
+end
+
+-- Old copies come through the Wayback Machine, but their links are the original ones.
+local function original(address)
+    return address:match("^https?://web%.archive%.org/web/%d+id_/(https?:.+)$") or address
+end
+
+function Page.oldCopy(address) return "https://web.archive.org/web/2id_/" .. address end
+
 function Page.simplify(html, base)
+    base = original(base)
     local title = html:match("<[Tt][Ii][Tt][Ll][Ee][^>]*>(.-)</[Tt]") or ""
     title = util.htmlEntitiesToUtf8(title):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
     local declared = html:match("<[Bb][Aa][Ss][Ee]%s([^>]*)>")
@@ -363,8 +381,8 @@ function Page.simplify(html, base)
         local href = attribute(rest, "href")
         if not href or href:match("^%s*#") or href:match("^%s*$") then return "<a>" end
         href = Page.clean(url.absolute(base, Page.clean(util.htmlEntitiesToUtf8(href))))
-        -- Mail, phone and app links lead nowhere on a Kindle.
-        if not href:match("^https?://") then return "<a>" end
+        -- Mail, phone and app links lead nowhere on a Kindle, and nobody shares from one.
+        if not href:match("^https?://") or isSharing(href) then return "<a>" end
         return '<a href="' .. Page.escape(href) .. '">'
     end)
     html = html:gsub("<a>(.-)</a>", function(words)
@@ -695,7 +713,7 @@ local function wikiArticle(lang, name, section)
     data, problem = wikiApi(lang, ask .. "&prop=text&section=" .. (section or "0"))
     if not data then return problem end
     local title = text(data.parse.title)
-    local body, facts = wikiClean(text(data.parse.text), address)
+    local body, facts = wikiClean(text(data.parse.text), "https://" .. lang .. ".wikipedia.org/wiki/")
     local out = { body }
     if section then
         local following
@@ -816,8 +834,8 @@ end
 function Page.load(address)
     address = Page.clean(unwrap(address))
     local result = github(address)
-    -- Out of requests: GitHub's own page is clumsy, but it is something.
-    if result and result.limited then result = nil end
+    -- GitHub's own page is clumsy, but better than nothing.
+    if result and (result.limited or result.code == 404) then result = nil end
     result = result or wikipedia(address) or webSearch(address) or archiveOrg(address)
     if not result then
         result = Page.fetch(address)

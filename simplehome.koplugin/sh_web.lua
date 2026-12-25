@@ -231,12 +231,37 @@ function Web:open(address, typed)
 end
 
 function Web:failed(page, address, typed)
+    if page.code == 404 or page.code == 410 then return self:missing(address) end
     if not page.retry then return say(page.error) end
     UIManager:show(ConfirmBox:new{
         text = page.error,
         ok_text = "Try again",
         ok_callback = function() self:open(address, typed) end,
     })
+end
+
+-- A dead link is not the end: the Wayback Machine may have it, or a search may.
+function Web:missing(address)
+    if Page.host(address) == "web.archive.org" then return say("There is no old copy of that page either.") end
+    local dialog
+    local function button(label, action)
+        return {{ text = label, callback = function()
+            UIManager:close(dialog)
+            if action then action() end
+        end }}
+    end
+    local words = url.unescape(address):gsub("[?#].*$", ""):gsub("/+$", ""):match("([^/]+)$") or ""
+    words = Page.host(address) .. " " .. words:gsub("%.%w+$", ""):gsub("[%-_%+]", " ")
+    dialog = ButtonDialog:new{
+        title = "This page no longer exists\n\n" .. Page.host(address),
+        title_align = "center",
+        buttons = {
+            button("Open an old copy", function() self:open(Page.oldCopy(address)) end),
+            button("Search the web for it", function() self:open(WEB_SEARCH:format(url.escape(words))) end),
+            button("Close"),
+        },
+    }
+    UIManager:show(dialog)
 end
 
 -- Keep the page we are leaving, so that going back is instant and lands on the

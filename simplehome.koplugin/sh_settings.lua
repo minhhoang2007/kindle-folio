@@ -50,7 +50,7 @@ local function setPowerOn(path, on, list)
     os.execute(string.format("sh '%s/boot/autostart.sh' %s >/tmp/simplehome-autostart.log 2>&1",
         path, on and "on" or "off"))
     if Settings.startsAtPowerOn() == on then
-        say(on and "Done. Simple Home will open when the Kindle starts."
+        say(on and "Done. Folio will open when the Kindle starts."
             or "Done. The Kindle will start normally.")
     else
         say("That did not work. Nothing was changed.")
@@ -78,12 +78,12 @@ function Settings.show(plugin)
                     list:reload()
                 end },
             { icon = "power", title = "Open when the Kindle starts",
-                subtitle = "Go straight to Simple Home after a restart",
+                subtitle = "Go straight to Folio after a restart",
                 right = auto and "On" or "Off", plain = true,
                 callback = function()
                     UIManager:show(ConfirmBox:new{
                         text = auto and "Start the Kindle normally again?" or
-                            "Open Simple Home every time the Kindle starts?\n\n" ..
+                            "Open Folio every time the Kindle starts?\n\n" ..
                             "This adds one small file to the system. To skip it once, " ..
                             "restart the Kindle with the cable plugged into a computer.",
                         ok_text = auto and "Turn off" or "Turn on",
@@ -101,7 +101,7 @@ function Settings.show(plugin)
             { icon = "exit", title = "Exit to Kindle", subtitle = "Back to Amazon's home screen",
                 callback = function()
                     UIManager:show(ConfirmBox:new{
-                        text = "Leave Simple Home?", ok_text = "Exit",
+                        text = "Leave Folio?", ok_text = "Exit",
                         ok_callback = function() Settings.leave() end,
                     })
                 end },

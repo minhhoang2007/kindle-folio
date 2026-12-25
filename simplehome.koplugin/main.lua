@@ -35,7 +35,7 @@ function SimpleHome:init()
     firstRun()
     Reading.firstRun()
     Dispatcher:registerAction("simplehome_show", {
-        category = "none", event = "ShowSimpleHome", title = "Simple Home", general = true,
+        category = "none", event = "ShowSimpleHome", title = "Folio", general = true,
     })
     self.ui.menu:registerToMainMenu(self)
     if self.ui.document then return end
@@ -84,7 +84,7 @@ end
 
 function SimpleHome:addToMainMenu(menu_items)
     menu_items.simplehome = {
-        text = "Simple Home",
+        text = "Folio",
         sorting_hint = "tools",
         sub_item_table = {
             {

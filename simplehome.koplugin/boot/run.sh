@@ -185,7 +185,7 @@ take_storage() {
 # Gives the computer the drive, and returns once the storage is ours again.
 usb_visit() {
     if cable_out; then
-        show "Plug in the cable" "Without it, Simple Home comes back in a minute"
+        show "Plug in the cable" "Without it, Folio comes back in a minute"
     else
         show "Connecting to your computer" "This takes a few seconds"
     fi
@@ -233,10 +233,10 @@ usb_visit() {
     else
         take_storage
     fi
-    show "Opening Simple Home"
+    show "Opening Folio"
 }
 
-show "Opening Simple Home"
+show "Opening Folio"
 while :; do
     : >"$NEXT"
     open_koreader >>"$LOG" 2>&1 </dev/null

@@ -1,4 +1,4 @@
-// Kindle Drop: move books between a Mac and a Kindle running Simple Home.
+// Kindle Drop: move books between a Mac and a Kindle running Folio.
 // Uses the USB cable when the Kindle is mounted, and Wi-Fi otherwise.
 
 #import <Cocoa/Cocoa.h>
