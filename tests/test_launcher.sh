@@ -14,6 +14,7 @@ echo "loop /mnt/base-us vfat" >"$R/proc/mounts"
 if [ "$CASE" = no_cable ]; then echo "not attached"; else echo configured; fi >"$R/sys/class/udc/x/state"
 
 fake() { printf '#!/bin/sh\n%s\n' "$2" >"$R/bin/$1"; chmod +x "$R/bin/$1"; }
+fake id 'echo 0'                      # the Kindle runs this as root
 fake status '[ "$(cat $R/gui)" = running ] && echo "lab126_gui start/running" || echo "lab126_gui stop/waiting"'
 fake stop 'echo stop_gui >>$R/events; echo stopped >$R/gui'
 fake start 'echo start_gui >>$R/events; echo running >$R/gui'
