@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Kindle Drop</string>
+    <key>CFBundleIdentifier</key><string>io.github.simplehome.kindledrop</string>
+    <key>CFBundleExecutable</key><string>Kindle Drop</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.3</string>
+    <key>CFBundleVersion</key><string>3</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Kindle Drop looks for your Kindle on this Wi-Fi network.</string>
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict><key>default</key><string>Send to Kindle</string></dict>
+            <key>NSMessage</key><string>sendToKindle</string>
+            <key>NSPortName</key><string>Kindle Drop</string>
+            <key>NSRequiredContext</key><dict/>
+            <key>NSSendFileTypes</key>
+            <array><string>public.data</string></array>
+        </dict>
+    </array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Book</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.adobe.pdf</string>
+                <string>org.idpf.epub-container</string>
+                <string>public.data</string>
+            </array>
+        </dict>
+    </array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>Kindle Drop</string>
+            <key>CFBundleURLSchemes</key>
+            <array><string>kindledrop</string></array>
+        </dict>
+    </array>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>Kindle Drop copies books to your Kindle when it is plugged in.</string>
+</dict>
+</plist>
