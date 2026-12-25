@@ -10,7 +10,7 @@ A clean home screen for KOReader on Kindle, plus a small Mac app that sends book
 </p>
 
 - **Library**: everything in your books folder, newest first
-- **Web**: a light text browser for Wikipedia, free ebooks, papers and GitHub, with downloads
+- **Web**: a light text browser for Wikipedia, free ebooks, papers and GitHub, with downloads. Swipe or tap the sides to turn pages
 - **Transfer**: send books to and from a Mac over Wi-Fi or USB. Wi-Fi turns on and off by itself
 - **Send to Kindle** in Finder's right-click and Share menus
 - Wi-Fi, light and USB switches on the home screen

@@ -1,7 +1,6 @@
 -- Fetching pages, and turning them into light HTML that e-ink can show quickly.
 
 local http = require("socket.http")
-local ltn12 = require("ltn12")
 local rapidjson = require("rapidjson")
 local socketutil = require("socketutil")
 local url = require("socket.url")
@@ -9,7 +8,7 @@ local util = require("util")
 
 local Page = {}
 
-local AGENT = "Mozilla/5.0 (Linux; Kindle) SimpleHome/0.1"
+local AGENT = "Mozilla/5.0 (X11; Linux armv7l; Kindle) SimpleHome/0.2"
 local MAX_PAGE = 3 * 1024 * 1024
 local MAX_SHOWN = 300 * 1024
 local MAX_REDIRECTS = 8
@@ -35,6 +34,17 @@ end
 
 local function decode(text) return (url.unescape(text)) end
 
+-- An address as it should go over the wire: no #part, and nothing unescaped.
+function Page.clean(address)
+    address = address:gsub("#.*$", ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("[\r\n\t]", "")
+    address = address:gsub("%%(%x?%x?)", function(hex) return #hex < 2 and "%25" .. hex or nil end)
+    return (address:gsub('[%c "<>\\^`{|}\127-\255]', function(c) return string.format("%%%02X", c:byte()) end))
+end
+
+function Page.host(address)
+    return ((address:match("^%a+://([^/?#:]+)") or ""):lower():gsub("^www%.", ""))
+end
+
 local function fileName(address, headers, kind)
     local given = headers["content-disposition"]
     local name = given and (given:match('filename="([^"]+)"') or given:match("filename=([^;]+)"))
@@ -43,20 +53,91 @@ local function fileName(address, headers, kind)
     return name
 end
 
+-- What a file is, from its first bytes. Servers often mislabel books.
+local function sniff(head)
+    if head:sub(1, 5) == "%PDF-" then return "pdf" end
+    if head:sub(1, 4) == "PK\3\4" and head:find("application/epub+zip", 1, true) then return "epub" end
+    if head:sub(61, 68) == "BOOKMOBI" then return "mobi" end
+    if head:sub(1, 8) == "AT&TFORM" then return "djvu" end
+end
+
+local function mimeOf(headers)
+    return (headers["content-type"] or "text/html"):lower():match("^[^;%s]+") or "text/html"
+end
+
+-- The name to save a book under, or nil when the answer is not a book.
+local function bookName(address, headers, kind)
+    local mime = mimeOf(headers)
+    kind = kind or BOOK_MIME[mime]
+    if kind then return fileName(address, headers, kind) end
+    if mime == "text/html" then return end
+    local name = fileName(address, headers)
+    if Page.isBook(address) or Page.isBook(name) then return name end
+end
+
+local UNREADABLE = { image = true, video = true, audio = true, font = true }
+local function unreadable(headers)
+    local mime = mimeOf(headers)
+    return UNREADABLE[mime:match("^%a+")] and mime ~= "image/vnd.djvu" or mime:find("zip", 1, true)
+        or mime:find("compressed", 1, true)
+end
+
+local NOT_A_PAGE = "The Kindle cannot open that kind of file"
+
+local function explain(code)
+    code = tostring(code)
+    if code:find("certificate") then
+        return "That site's security certificate did not check out. If every site says this, check the Kindle's date."
+    elseif code:find("timeout") or code == "wantread" or code == "wantwrite" then
+        return "The site took too long to answer"
+    elseif code:find("host") or code:find("resol") or code:find("[Nn]ame") then
+        return "Could not find that site. Check the address and the Wi-Fi."
+    end
+    return "Could not reach that site (" .. code .. ")"
+end
+
+local REFUSED = {
+    [401] = "That page needs a login", [402] = "That page is for subscribers",
+    [403] = "That site does not let this browser in", [404] = "Page not found", [410] = "That page is gone",
+    [429] = "That site is busy. Try again in a minute.", [451] = "That page is not available here",
+}
+
+local function keepCookies(jar, address, given)
+    if not given then return end
+    local host = Page.host(address)
+    jar[host] = jar[host] or {}
+    for name, value in ("," .. given):gmatch(",%s*([^=;,%s]+)=([^;,]*)") do jar[host][name] = value end
+end
+
+local function cookiesFor(jar, address)
+    local pairs_ = {}
+    for name, value in pairs(jar[Page.host(address)] or {}) do table.insert(pairs_, name .. "=" .. value) end
+    return #pairs_ > 0 and table.concat(pairs_, "; ") or nil
+end
+
 -- Fetch an address. HTML and text come back in `body`. A book is written to
 -- `save_to` when given, and otherwise only announced through `book`.
+-- `retry` is set on errors that may go away by themselves.
 function Page.fetch(address, save_to, accept)
-    for _ = 1, MAX_REDIRECTS do
-        local chunks, size, file, headers_seen = {}, 0, nil, nil
-        local problem
+    local jar, retried = {}, false
+    address = Page.clean(address)
+    local hops = 0
+    while hops < MAX_REDIRECTS do
+        local chunks, size, head, file = {}, 0, "", nil
+        local problem, kind, seen, stopped
         local function sink(chunk)
             if not chunk then return 1 end
             size = size + #chunk
+            if #head < 100 then head = head .. chunk:sub(1, 100) end
             if file then
-                return file:write(chunk) and 1 or nil, "The Kindle is full"
+                if file:write(chunk) then return 1 end
+                problem = "The Kindle is full"
+                return nil, problem
             end
+            kind = kind or (size >= 68 and sniff(head)) or nil
+            if kind then return nil, "book" end
             table.insert(chunks, chunk)
-            if size > MAX_PAGE and not save_to then
+            if size > MAX_PAGE then
                 problem = "That page is too big"
                 return nil, problem
             end
@@ -67,47 +148,63 @@ function Page.fetch(address, save_to, accept)
             if not file then return { error = "Cannot write to the books folder" } end
         end
         socketutil:set_timeout(15, save_to and 1800 or 45)
-        local method = "GET"
-        if not save_to and Page.isBook(address) then method = "HEAD" end
         local ok, code, headers = http.request{
             url = address,
-            method = method,
+            method = "GET",
             redirect = false,
             sink = sink,
             headers = {
                 ["User-Agent"] = AGENT,
                 ["Accept"] = accept or "text/html,application/xhtml+xml,*/*;q=0.8",
+                ["Accept-Language"] = "en,vi;q=0.8",
                 ["Accept-Encoding"] = "identity",
+                ["Cookie"] = cookiesFor(jar, address),
             },
+            -- Stop before the body when it is a book or something unreadable.
+            response_headers = function(status, answer)
+                seen = answer
+                if save_to or status < 200 or status >= 300 then return end
+                stopped = bookName(address, answer) or unreadable(answer)
+                return stopped and true or nil
+            end,
         }
         socketutil:reset_timeout()
         if file then file:close() end
-        headers_seen = type(headers) == "table" and headers or {}
+        headers = type(headers) == "table" and headers or seen or {}
 
-        if not ok or type(code) ~= "number" then
-            return { error = problem or ("Could not open the page (" .. tostring(code) .. ")") }
+        if kind and not save_to then
+            return { address = address, book = fileName(address, headers, kind),
+                size = tonumber(headers["content-length"]) }
         end
-        local location = headers_seen.location
-        if code >= 300 and code < 400 and location then
-            address = url.absolute(address, location)
-        elseif code >= 400 then
-            if code == 403 and address:find("^https://api%.github%.com") then
-                return { error = "GitHub allows 60 requests an hour. Try again later." }
+        if not ok or type(code) ~= "number" then
+            if problem then return { error = problem } end
+            -- The first connection after Wi-Fi wakes up is often dropped.
+            if retried or tostring(code):find("certificate") or tostring(code):find("timeout") then
+                return { error = explain(code), retry = true, unreachable = not seen }
             end
-            return { error = code == 404 and "Page not found" or ("The site answered " .. code) }
+            retried = true
+        elseif code >= 300 and code < 400 and headers.location then
+            keepCookies(jar, address, headers["set-cookie"])
+            address = Page.clean(url.absolute(address, Page.clean(headers.location)))
+            if not address:match("^https?://") then return { error = "That link opens in an app, not a browser" } end
+            hops = hops + 1
+        elseif code >= 300 then
+            if address:find("^https://api%.github%.com") and (code == 403 or code == 429) then
+                return { error = "GitHub allows 60 requests an hour. Try again later.", limited = true }
+            end
+            return { error = REFUSED[code] or code >= 500 and "That site is having trouble. Try again later."
+                or ("The site answered " .. code), code = code, retry = code == 429 or code >= 500 }
         else
-            local mime = (headers_seen["content-type"] or "text/html"):lower():match("^[^;%s]+")
-            local kind = BOOK_MIME[mime]
-            local attached = (headers_seen["content-disposition"] or ""):find("attachment")
-            if kind or (mime ~= "text/html" and (Page.isBook(address) or
-                    (attached and Page.isBook(fileName(address, headers_seen))))) then
-                local expected = tonumber(headers_seen["content-length"])
+            local mime = mimeOf(headers)
+            local name = bookName(address, headers, sniff(head))
+            if name then
+                local expected = tonumber(headers["content-length"])
                 if save_to and expected and expected ~= size then
-                    return { error = "The download was cut short" }
+                    return { error = "The download was cut short", retry = true }
                 end
-                return { address = address, book = fileName(address, headers_seen, kind),
-                    size = expected or (save_to and size) or nil }
+                return { address = address, book = name, size = expected or (save_to and size) or nil }
             end
+            if unreadable(headers) then return { error = NOT_A_PAGE } end
             local body = table.concat(chunks)
             if save_to then
                 local f = io.open(save_to, "rb")
@@ -117,29 +214,66 @@ function Page.fetch(address, save_to, accept)
             -- Some download buttons lead to a page that forwards to the file.
             local forward = body:match('<[Mm][Ee][Tt][Aa][^>]-[Rr]efresh[^>]->')
             forward = forward and forward:match('[Uu][Rr][Ll]=%s*[\'"]?([^\'">]+)')
-            if forward and (save_to or #body < 4000) then
-                address = url.absolute(address, util.htmlEntitiesToUtf8(forward))
+            forward = forward and Page.clean(url.absolute(address, util.htmlEntitiesToUtf8(forward)))
+            if forward and forward ~= address and (save_to or #body < 4000) then
+                keepCookies(jar, address, headers["set-cookie"])
+                address = forward
+                hops = hops + 1
             elseif save_to then
                 return { error = "That link is a page, not a book", page = address }
-            elseif method == "HEAD" then
-                return Page.fetchPage(address, accept)
             else
-                return { address = address, body = body, mime = mime }
+                return { address = address, body = body, mime = mime,
+                    charset = (headers["content-type"] or ""):lower():match("charset=[\"']?([%w%-_]+)") }
             end
         end
     end
-    return { error = "Too many redirects" }
+    return { error = "That site keeps sending us in circles" }
 end
 
--- A plain GET for a page whose address only looks like a book.
-function Page.fetchPage(address, accept)
-    local separator = address:find("?", 1, true) and "&" or "?"
-    return Page.fetch(address .. separator .. "view=page", nil, accept)
+-- Text encoding ---------------------------------------------------------------
+
+local CP1252 = {}
+for i, code in ipairs({ 0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039,
+    0x152, 0x8D, 0x17D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122,
+    0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178 }) do
+    CP1252[string.char(127 + i)] = util.unicodeCodepointToUtf8(code)
+end
+for code = 0xA0, 0xFF do CP1252[string.char(code)] = util.unicodeCodepointToUtf8(code) end
+
+local UTF8 = { "^[\194-\223][\128-\191]", "^\224[\160-\191][\128-\191]", "^[\225-\239][\128-\191][\128-\191]",
+    "^\240[\144-\191][\128-\191][\128-\191]", "^[\241-\244][\128-\191][\128-\191][\128-\191]" }
+
+-- Old pages are often not UTF-8, and one bad byte would upset the page viewer.
+function Page.toUtf8(body, charset)
+    charset = charset or body:sub(1, 2048):lower():match("<meta[^>]-charset=[\"']?([%w%-_]+)")
+    body = body:gsub("^\239\187\191", ""):gsub("%z", "")
+    if charset and (charset:find("^iso%-8859%-1") or charset:find("1252") or charset == "latin1") then
+        return (body:gsub("[\128-\255]", CP1252))
+    end
+    return (body:gsub("[\128-\255]+", function(run)
+        local position, fixed = 1, nil
+        while position <= #run do
+            local stop
+            for _, shape in ipairs(UTF8) do
+                stop = select(2, run:find(shape, position))
+                if stop then break end
+            end
+            if not stop then
+                fixed = fixed or { run:sub(1, position - 1) }
+                table.insert(fixed, CP1252[run:sub(position, position)])
+                stop = position
+            elseif fixed then
+                table.insert(fixed, run:sub(position, stop))
+            end
+            position = stop + 1
+        end
+        return fixed and table.concat(fixed)
+    end))
 end
 
 -- HTML clean-up -------------------------------------------------------------
 
-local DROP = { "script", "style", "noscript", "svg", "iframe", "template", "head", "form",
+local DROP = { "script", "style", "noscript", "svg", "iframe", "template", "head",
     "button", "select", "video", "audio", "canvas", "object", "dialog" }
 local KEEP = {}
 for tag in ([[p div br hr h1 h2 h3 h4 h5 h6 ul ol li dl dt dd table tr td th thead tbody
@@ -152,7 +286,7 @@ local function anyCase(word)
     return (word:gsub("%a", function(c) return "[" .. c:lower() .. c:upper() .. "]" end))
 end
 
-local function dropElement(html, tag)
+local function dropElement(html, tag, keep)
     local open, close = "<" .. anyCase(tag) .. "[%s>/]", "</" .. anyCase(tag) .. "%s*>"
     local out, position = {}, 1
     while true do
@@ -160,7 +294,10 @@ local function dropElement(html, tag)
         if not from then break end
         table.insert(out, html:sub(position, from - 1))
         local _, to = html:find(close, from)
-        if not to then
+        local opened = html:find(">", from, true)
+        if to and keep and keep(html:sub(from, to)) then
+            table.insert(out, html:sub(from, to))
+        elseif not to or (tag == "svg" and opened and html:sub(opened - 1, opened) == "/>") then
             -- Never closed: skip just the tag.
             to = html:find(">", from, true) or #html
         end
@@ -175,36 +312,79 @@ function Page.escape(text)
         :gsub('"', "&quot;"))
 end
 
+local function visible(html)
+    return #(html:gsub("<[^>]*>", ""):gsub("&%w+;", " "):gsub("%s+", ""))
+end
+
+local function attribute(rest, name)
+    local start = "%f[%w%-_:]" .. anyCase(name) .. "%s*=%s*"
+    return rest:match(start .. '"([^"]*)"') or rest:match(start .. "'([^']*)'") or rest:match(start .. "([^%s>\"']+)")
+end
+
+-- Search boxes go, but some sites wrap the whole page in a form.
+local function longForm(form) return visible(form) > 1500 end
+local function pager(nav) return nav:find("paginat") or nav:find('rel="next"') end
+
+-- Just the part worth reading, when the page says which part that is.
+local function mainPart(html)
+    local from = html:find("<[Mm][Aa][Ii][Nn][%s>]")
+    local to = from and select(2, html:find(".*</[Mm][Aa][Ii][Nn]%s*>"))
+    if to and to > from and visible(html:sub(from, to)) > 300 then return html:sub(from, to) end
+    local lean = dropElement(dropElement(dropElement(html, "nav", pager), "footer"), "aside")
+    local first = lean:find("<[Aa]rticle[%s>]")
+    if first and not lean:find("<[Aa]rticle[%s>]", first + 1) then
+        local _, last = lean:find("</[Aa]rticle%s*>", first)
+        if last and visible(lean:sub(first, last)) > 1500 then return lean:sub(first, last) end
+    end
+    return visible(lean) > 200 and lean or html
+end
+
 function Page.simplify(html, base)
     local title = html:match("<[Tt][Ii][Tt][Ll][Ee][^>]*>(.-)</[Tt]") or ""
     title = util.htmlEntitiesToUtf8(title):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
+    local declared = html:match("<[Bb][Aa][Ss][Ee]%s([^>]*)>")
+    declared = declared and attribute(declared, "href")
+    if declared then base = url.absolute(base, util.htmlEntitiesToUtf8(declared)) end
     html = html:gsub("<!%-%-.-%-%->", "")
     for _, tag in ipairs(DROP) do html = dropElement(html, tag) end
+    html = dropElement(html, "form", longForm)
+    html = mainPart(html):gsub("[\1\2]", "")
     html = html:gsub("<([/!?]?)([%w:]*)([^>]*)>", function(slash, tag, rest)
         tag = tag:lower()
+        if tag == "img" then
+            -- Remember what a picture shows, in case a link has nothing else in it.
+            local alt = attribute(rest, "alt")
+            return alt and alt:find("%w") and "\1" .. alt:gsub("<", "&lt;") .. "\2" or ""
+        end
         if not KEEP[tag] or slash == "!" or slash == "?" then return "" end
         if slash == "/" then return "</" .. tag .. ">" end
         if tag == "br" or tag == "hr" then return "<" .. tag .. "/>" end
         if tag ~= "a" then return "<" .. tag .. ">" end
-        local href = rest:match('[Hh][Rr][Ee][Ff]%s*=%s*"([^"]*)"')
-            or rest:match("[Hh][Rr][Ee][Ff]%s*=%s*'([^']*)'")
-            or rest:match("[Hh][Rr][Ee][Ff]%s*=%s*([^%s>]+)")
-        if not href or href:match("^%s*#") or href:lower():match("^%s*javascript:")
-                or href:lower():match("^%s*mailto:") then
-            return "<a>"
-        end
-        href = util.htmlEntitiesToUtf8(href):gsub("^%s+", ""):gsub("%s+$", "")
-        return '<a href="' .. Page.escape(url.absolute(base, href)) .. '">'
+        local href = attribute(rest, "href")
+        if not href or href:match("^%s*#") or href:match("^%s*$") then return "<a>" end
+        href = Page.clean(url.absolute(base, Page.clean(util.htmlEntitiesToUtf8(href))))
+        -- Mail, phone and app links lead nowhere on a Kindle.
+        if not href:match("^https?://") then return "<a>" end
+        return '<a href="' .. Page.escape(href) .. '">'
     end)
-    -- Links that only wrapped a picture are dead weight now.
-    html = html:gsub('<a href="[^"]*">%s*</a>', ""):gsub("<a>(.-)</a>", "%1")
+    html = html:gsub("<a>(.-)</a>", function(words)
+        return words:find("^%s*Skip to") and "" or words
+    end)
+    html = html:gsub('(<a href="[^"]*">)(.-)</a>', function(open, words)
+        local plain = words:gsub("\1[^\2]*\2", "")
+        if plain:gsub("<[^>]*>", ""):gsub("&nbsp;", ""):find("%S") then return open .. plain .. "</a>" end
+        local alt = words:match("\1([^\2]*)\2")
+        return alt and open .. alt .. "</a>" or ""
+    end)
+    html = html:gsub("\1[^\2]*\2", ""):gsub("[\1\2]", "")
     for _ = 1, 3 do
         html = html:gsub("<(%w+)>%s*</(%w+)>", function(a, b)
             if a == b and a ~= "td" and a ~= "th" then return "" end
         end)
     end
     if #html > MAX_SHOWN then
-        html = html:sub(1, MAX_SHOWN):gsub("<[^>]*$", "") .. "<p><i>(page cut short)</i></p>"
+        html = html:sub(1, MAX_SHOWN):gsub("[\192-\255][\128-\191]*$", ""):gsub("<[^>]*$", ""):gsub("&[^;%s]*$", "")
+            .. "<p><i>(page cut short)</i></p>"
     end
     return html, title
 end
@@ -216,10 +396,10 @@ local API = "https://api.github.com"
 
 local function api(path, accept)
     local result = Page.fetch(API .. path, nil, accept or "application/vnd.github+json")
-    if result.error then return nil, result.error end
+    if result.error then return nil, result end
     if accept then return result.body end
     local ok, data = pcall(rapidjson.decode, result.body or "")
-    if not ok or type(data) ~= "table" then return nil, "GitHub sent something unexpected" end
+    if not ok or type(data) ~= "table" then return nil, { error = "GitHub sent something unexpected" } end
     return data
 end
 
@@ -235,7 +415,7 @@ end
 
 local function searchPage(query)
     local data, problem = api("/search/repositories?per_page=30&q=" .. query)
-    if not data then return { error = problem } end
+    if not data then return problem end
     local out = {}
     for _, repo in ipairs(data.items or {}) do
         table.insert(out, string.format("<h3>%s</h3><div>%s</div><div><small>%d stars</small></div>",
@@ -249,7 +429,8 @@ end
 local function folderPage(repo, ref, path)
     local query = ref and ("?ref=" .. ref) or ""
     local data, problem = api("/repos/" .. repo .. "/contents/" .. path .. query)
-    if not data then return { error = problem } end
+    if not data then return problem end
+    if data.type then return { error = "That is a file, not a folder" } end
     table.sort(data, function(a, b)
         if (a.type == "dir") ~= (b.type == "dir") then return a.type == "dir" end
         return text(a.name):lower() < text(b.name):lower()
@@ -263,7 +444,7 @@ local function folderPage(repo, ref, path)
         local name = text(entry.name) .. (entry.type == "dir" and "/" or "")
         local target = text(entry.html_url)
         if Page.isBook(name) and text(entry.download_url) ~= "" then target = entry.download_url end
-        table.insert(out, "<li>" .. link(target, name) .. "</li>")
+        table.insert(out, "<li>" .. (target ~= "" and link(target, name) or Page.escape(name)) .. "</li>")
     end
     table.insert(out, "</ul>")
     local readme = api("/repos/" .. repo .. "/readme" .. (path ~= "" and "/" .. path or "") .. query,
@@ -283,19 +464,22 @@ local function filePage(repo, ref, path)
     if path:lower():match("%.md$") or path:lower():match("%.markdown$") or path:lower():match("%.rst$") then
         local body, problem = api("/repos/" .. repo .. "/contents/" .. path .. "?ref=" .. ref,
             "application/vnd.github.html")
-        if not body then return { error = problem } end
+        if not body then return problem end
         return { html = (Page.simplify(body, "https://github.com/" .. repo .. "/blob/" .. ref .. "/" .. path)),
             title = name }
     end
     local result = Page.fetch(raw)
+    -- Readme files link to folders as if they were files.
+    if result.code == 404 then return folderPage(repo, ref ~= "HEAD" and ref or nil, path) end
     if not result.body then return result end
     if result.body:find("%z") then return { error = "That file is not text or a book" } end
     return { html = "<pre>" .. Page.escape(result.body:sub(1, MAX_SHOWN)) .. "</pre>", title = name }
 end
 
-local function releasesPage(repo)
-    local data, problem = api("/repos/" .. repo .. "/releases?per_page=10")
-    if not data then return { error = problem } end
+local function releasesPage(repo, tag)
+    local data, problem = api("/repos/" .. repo .. "/releases" .. (tag and "/tags/" .. tag or "?per_page=10"))
+    if not data then return problem end
+    if tag then data = { data } end
     local out = { "<h2>" .. Page.escape(repo) .. " releases</h2>" }
     for _, release in ipairs(data) do
         local name = text(release.name) ~= "" and release.name or text(release.tag_name)
@@ -310,7 +494,9 @@ local function releasesPage(repo)
 end
 
 local NOT_USERS = { topics = true, explore = true, trending = true, settings = true, login = true,
-    features = true, about = true, orgs = true, sponsors = true, marketplace = true, apps = true }
+    features = true, about = true, orgs = true, sponsors = true, marketplace = true, apps = true,
+    search = true, collections = true, pricing = true, security = true, enterprise = true, solutions = true,
+    resources = true, signup = true, notifications = true, events = true, contact = true, site = true }
 
 local function github(address)
     local query = address:match("^https?://github%.com/search%?.-q=([^&#]+)")
@@ -322,7 +508,7 @@ local function github(address)
     if not owner then
         if NOT_USERS[path] then return end
         local data, problem = api("/users/" .. path .. "/repos?per_page=60&sort=updated")
-        if not data then return { error = problem } end
+        if not data then return problem end
         local out = { "<h2>" .. Page.escape(path) .. "</h2><ul>" }
         for _, repo in ipairs(data) do
             table.insert(out, "<li>" .. link(text(repo.html_url), text(repo.name)) .. " "
@@ -340,6 +526,8 @@ local function github(address)
         return filePage(repo, ref, encodePath(decode(inner)))
     end
     if rest == "releases" or rest == "releases/latest" then return releasesPage(repo) end
+    local tag = rest:match("^releases/tag/(.+)$")
+    if tag then return releasesPage(repo, tag) end
 end
 
 -- Wikipedia -----------------------------------------------------------------
@@ -412,22 +600,20 @@ function Page.formula(mathml)
     return (table.concat(stack[1].out):gsub("  +", " "):gsub("^ ", ""):gsub(" $", ""))
 end
 
-local WIKI_ERROR = { missingtitle = "Wikipedia has no page with that name" }
-
 local function wikiApi(lang, query)
     local result = Page.fetch("https://" .. lang .. ".wikipedia.org/w/api.php?format=json&formatversion=2&"
         .. query, nil, "application/json")
-    if result.error then return nil, result.error end
+    if result.error then return nil, result end
     local ok, data = pcall(rapidjson.decode, result.body or "")
-    if not ok or type(data) ~= "table" then return nil, "Wikipedia sent something unexpected" end
-    if data.error then return nil, WIKI_ERROR[data.error.code] or "Wikipedia could not answer that" end
+    if not ok or type(data) ~= "table" then return nil, { error = "Wikipedia sent something unexpected" } end
+    if data.error then return nil, { error = "Wikipedia could not answer that", code = data.error.code } end
     return data
 end
 
 local function wikiSearch(lang, query)
     local data, problem = wikiApi(lang, "action=query&generator=search&gsrlimit=12&prop=extracts&exintro=1"
         .. "&explaintext=1&exsentences=2&exlimit=max&gsrsearch=" .. query)
-    if not data then return { error = problem } end
+    if not data then return problem end
     local pages = data.query and data.query.pages or {}
     table.sort(pages, function(a, b) return (a.index or 0) < (b.index or 0) end)
     local out = {}
@@ -475,6 +661,8 @@ local function wikiClean(html, address)
     html = dropClass(html, "sup", "reference")
     html = dropClass(html, "ol", "references")
     for _, class in ipairs({ "shortdescription", "hatnote" }) do html = dropClass(html, "div", class) end
+    -- Links to articles nobody has written yet.
+    html = html:gsub('<a%s[^>]-redlink=1[^>]*>(.-)</a>', "%1")
     html = html:gsub('<%a+[^>]-class="[^"]*%f[%w]navbox%f[^%w].*$', "")
     html = html:gsub("<math[^>]*>(.-)</math>", Page.formula)
     local facts
@@ -492,7 +680,10 @@ local function wikiArticle(lang, name, section)
     local address = "https://" .. lang .. ".wikipedia.org/wiki/" .. name
     local ask = "action=parse&redirects=1&disableeditsection=1&disablelimitreport=1&page=" .. url.escape(decode(name))
     local toc, problem = wikiApi(lang, ask .. "&prop=tocdata")
-    if not toc then return { error = problem } end
+    if not toc then
+        -- No such article: show what comes closest.
+        return problem.code == "missingtitle" and wikiSearch(lang, url.escape((decode(name):gsub("_", " ")))) or problem
+    end
     local sections = {}
     for _, entry in ipairs((toc.parse.tocdata or {}).sections or {}) do
         local label = util.htmlEntitiesToUtf8((text(entry.line):gsub("<[^>]*>", "")))
@@ -502,7 +693,7 @@ local function wikiArticle(lang, name, section)
     end
     local data
     data, problem = wikiApi(lang, ask .. "&prop=text&section=" .. (section or "0"))
-    if not data then return { error = problem } end
+    if not data then return problem end
     local title = text(data.parse.title)
     local body, facts = wikiClean(text(data.parse.text), address)
     local out = { body }
@@ -530,32 +721,120 @@ local function wikiArticle(lang, name, section)
 end
 
 local function wikipedia(address)
-    local lang, path = address:match("^https?://(%w+)%.wikipedia%.org/([^#]+)")
-    if not lang then lang, path = address:match("^https?://(%w+)%.m%.wikipedia%.org/([^#]+)") end
+    local lang, path = address:match("^https?://([%w%-]+)%.wikipedia%.org/([^#]+)")
+    if not lang then lang, path = address:match("^https?://([%w%-]+)%.m%.wikipedia%.org/([^#]+)") end
     if not lang or lang == "www" then return end
     local query = path:match("^w/index%.php%?search=([^&]+)")
     if query then return wikiSearch(lang, query) end
     local name = path:match("^wiki/([^?]+)")
     -- Lists, files and help pages are fine as they are.
-    if name and not name:match("^%a+:%S") then return wikiArticle(lang, name, path:match("[?&]section=(%d+)")) end
+    if name and not name:match("^%a+:[^_%s]") then return wikiArticle(lang, name, path:match("[?&]section=(%d+)")) end
+end
+
+-- Web search ------------------------------------------------------------------
+
+local function plain(html)
+    return (html:gsub("<[^>]*>", ""):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""))
+end
+
+-- DuckDuckGo wraps its results in a redirect.
+local function unwrap(address)
+    local wrapped = address:match("duckduckgo%.com/l/%?.-uddg=([^&]+)")
+    return wrapped and decode(wrapped) or address
+end
+
+local function webSearch(address)
+    local query = address:match("^https://html%.duckduckgo%.com/html/%?q=([^&]+)")
+    if not query then return end
+    local result = Page.fetch(address)
+    if not result.body then return result end
+    local body, out = Page.toUtf8(result.body, result.charset), {}
+    local position = 1
+    while true do
+        local from, to, rest, name = body:find('<a%s([^>]-class="result__a"[^>]*)>(.-)</a>', position)
+        if not from then break end
+        position = to + 1
+        local after = body:find('class="result__a"', position, true) or #body
+        local about = body:sub(position, after):match('class="result__snippet"[^>]*>(.-)</a>')
+        local target = unwrap(url.absolute(address, util.htmlEntitiesToUtf8(attribute(rest, "href") or "")))
+        -- What is left on duckduckgo.com are adverts.
+        if Page.host(target) ~= "duckduckgo.com" then
+            table.insert(out, '<h3><a href="' .. Page.escape(Page.clean(target)) .. '">' .. plain(name) .. "</a></h3><div><small>"
+                .. Page.escape(Page.host(target)) .. "</small></div><div>" .. plain(about or "") .. "</div>")
+        end
+    end
+    if #out == 0 then
+        if body:find("No%s+results") or body:find("no%-results") then
+            table.insert(out, "<p>Nothing found. Try other words.</p>")
+        else
+            return { error = "The search site is not answering right now. Wait a minute, or search on one of the sites instead.",
+                retry = true }
+        end
+    end
+    return { html = table.concat(out), title = decode((query:gsub("+", " "))) }
+end
+
+-- Internet Archive ------------------------------------------------------------
+-- Its pages need JavaScript, so list the files that can be read here.
+
+local function archiveOrg(address)
+    local id = address:match("^https?://w?w?w?%.?archive%.org/details/([^/?]+)")
+    if not id then return end
+    local result = Page.fetch("https://archive.org/metadata/" .. id, nil, "application/json")
+    if result.error then return result end
+    local ok, data = pcall(rapidjson.decode, result.body or "")
+    if not ok or type(data) ~= "table" or type(data.metadata) ~= "table" then
+        return { error = "The Internet Archive has nothing by that name" }
+    end
+    local about = data.metadata
+    local title = text(about.title) ~= "" and about.title or id
+    local out = { "<h2>" .. Page.escape(title) .. "</h2>" }
+    if text(about.creator) ~= "" then table.insert(out, "<p>" .. Page.escape(about.creator) .. "</p>") end
+    local files = {}
+    for _, file in ipairs(type(data.files) == "table" and data.files or {}) do
+        local name = text(file.name)
+        if Page.isBook(name) and tostring(file.private) ~= "true" then
+            local size = tonumber(file.size)
+            table.insert(files, "<li>" .. link("https://archive.org/download/" .. id .. "/" .. encodePath(name), name)
+                .. (size and " <small>" .. util.getFriendlySize(size) .. "</small>" or "") .. "</li>")
+        end
+    end
+    if tostring(about["access-restricted-item"]) == "true" then
+        table.insert(out, "<p>This one can only be borrowed on the website.</p>")
+    elseif #files > 0 then
+        table.insert(out, "<h3>Download</h3><ul>" .. table.concat(files) .. "</ul>")
+    else
+        table.insert(out, "<p>No books to download here.</p>")
+    end
+    if text(about.description) ~= "" then
+        table.insert(out, "<hr/><div>" .. (Page.simplify(about.description, address)) .. "</div>")
+    end
+    return { html = table.concat(out), title = title }
 end
 
 -- One call for the browser: returns {html, title, address}, {book, size, address} or {error}.
 function Page.load(address)
-    -- DuckDuckGo wraps its results in a redirect.
-    local wrapped = address:match("duckduckgo%.com/l/%?.-uddg=([^&]+)")
-    if wrapped then address = decode(wrapped) end
-    local result = github(address) or wikipedia(address)
+    address = Page.clean(unwrap(address))
+    local result = github(address)
+    -- Out of requests: GitHub's own page is clumsy, but it is something.
+    if result and result.limited then result = nil end
+    result = result or wikipedia(address) or webSearch(address) or archiveOrg(address)
     if not result then
         result = Page.fetch(address)
         if result.body then
-            if result.mime == "text/plain" or result.mime == "application/json" then
-                result.html = "<pre>" .. Page.escape(result.body:sub(1, MAX_SHOWN)) .. "</pre>"
+            local body = result.body
+            if body:sub(1, 2) == "\31\139" then return { error = NOT_A_PAGE } end
+            body = Page.toUtf8(body, result.charset)
+            if result.mime:find("html") or result.mime:find("xml") then
+                result.html, result.title = Page.simplify(body, result.address)
+                if visible(result.html) < 40 and body:find("<[Ss][Cc][Rr][Ii][Pp][Tt]") then
+                    return { error = "That site only works in a full browser" }
+                end
+            elseif result.mime:find("^text/") or result.mime:find("json") then
+                result.html = "<pre>" .. Page.escape(body:sub(1, MAX_SHOWN):gsub("[\192-\255][\128-\191]*$", "")) .. "</pre>"
                 result.title = result.address
-            elseif result.mime:find("html") or result.mime:find("xml") then
-                result.html, result.title = Page.simplify(result.body, result.address)
             else
-                return { error = "The Kindle cannot open that kind of file" }
+                return { error = NOT_A_PAGE }
             end
             result.body = nil
         end

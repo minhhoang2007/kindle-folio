@@ -24,7 +24,7 @@ local CSS = [[
 body { margin: 0; line-height: 1.35; }
 a, a:link { color: black; text-decoration: underline; }
 p { margin: 0.5em 0; }
-h1 { font-size: 1.35em; } h2 { font-size: 1.2em; } h3 { font-size: 1.1em; }
+h1 { font-size: 1.35em; } h2 { font-size: 1.2em; } h3 { font-size: 1.1em; margin: 0.8em 0 0.1em; }
 pre, code { font-family: 'Droid Sans Mono'; font-size: 0.8em; }
 ul, ol { margin: 0.4em 0; padding-left: 1.2em; } li { margin: 0.45em 0; }
 ]]
@@ -45,6 +45,8 @@ local SITES = {
 }
 local WEB_SEARCH = "https://html.duckduckgo.com/html/?q=%s"
 
+local KEPT = 8
+
 local Web = {}
 
 local function say(message)
@@ -57,7 +59,22 @@ end
 
 -- Page viewer ---------------------------------------------------------------
 
-local Viewer = UI.Screen:extend{ page = nil, web = nil }
+local Viewer = UI.Screen:extend{ page = nil, web = nil, place = 1 }
+
+-- A finger is wider than a line of text, so a near miss counts as a hit.
+local function nearestLink(box, pos)
+    local page = box.document:openPage(box.page_number)
+    local links = page:getPageLinks()
+    page:close()
+    local best, best_distance = nil, px(12)
+    for _, link in ipairs(links) do
+        local dx = math.max(link.x0 - pos.x, 0, pos.x - link.x1)
+        local dy = math.max(link.y0 - pos.y, 0, pos.y - link.y1)
+        local distance = math.max(dx, dy)
+        if link.uri and distance < best_distance then best, best_distance = link, distance end
+    end
+    return best
+end
 
 function Viewer:headerRight()
     local group = HorizontalGroup:new{ align = "center" }
@@ -76,7 +93,7 @@ function Viewer:back() self.web:back() end
 
 function Viewer:compose(rows, width)
     table.insert(rows, VerticalSpan:new{ width = px(4) })
-    table.insert(rows, ScrollHtmlWidget:new{
+    self.scroller = ScrollHtmlWidget:new{
         html_body = self.page.html,
         css = CSS,
         default_font_size = px(19),
@@ -86,7 +103,20 @@ function Viewer:compose(rows, width)
         html_link_tapped_callback = function(link)
             if link.uri then self.web:open(link.uri) end
         end,
-    })
+    }
+    local box = self.scroller.htmlbox_widget
+    box.getLinkByPosition = nearestLink
+    if self.place > 1 and self.place <= box.page_count then
+        box:setPageNumber(self.place)
+        self.scroller:_updateScrollBar()
+    end
+    table.insert(rows, self.scroller)
+end
+
+function Viewer:onSwipe(_, ges)
+    if ges.direction == "west" then self.scroller:scrollText(1)
+    elseif ges.direction == "east" then self.scroller:scrollText(-1) end
+    return true
 end
 
 -- Browsing ------------------------------------------------------------------
@@ -103,7 +133,10 @@ function Web:showSites()
     for i, mark in ipairs(bookmarks()) do
         table.insert(items, { icon = "bookmark", title = mark.title,
             subtitle = mark.address:gsub("^https?://", ""),
-            callback = function() self:open(mark.address) end,
+            callback = function()
+                self.site = nil
+                self:open(mark.address)
+            end,
             hold_callback = function() self:unbookmark(i) end })
     end
     for _, site in ipairs(SITES) do
@@ -122,7 +155,7 @@ function Web:ask(site)
     local dialog
     local function go()
         local input = util.trim(dialog:getInputText())
-        local address
+        local address, typed
         if input == "" then
             address = site and site[3]
             if not address then return end
@@ -137,13 +170,14 @@ function Web:ask(site)
             else
                 address = site[2]:format(url.escape(input))
             end
-        elseif input:match("^[%w%-%.]+%.%a%a+[/%w]*") and not input:find("%s") then
+        elseif not input:find("%s") and (input .. "/"):match("^%w[%w%-%.]*%.%a%a+:?%d*[/?]") then
             address = "https://" .. input
+            typed = input
         else
             address = WEB_SEARCH:format(url.escape(input))
         end
         UIManager:close(dialog)
-        self:open(address)
+        self:open(address, typed)
     end
     dialog = InputDialog:new{
         title = site and site[1] or "Search or type an address",
@@ -163,7 +197,8 @@ function Web:online(action)
     NetworkMgr:turnOnWifiAndWaitForConnection(action)
 end
 
-function Web:open(address, going_back)
+-- `typed` is what was typed when the address is only a guess at it.
+function Web:open(address, typed)
     if not address:match("^https?://") then return say("The Kindle cannot open that link.") end
     self:online(function()
         Trapper:wrap(function()
@@ -171,31 +206,66 @@ function Web:open(address, going_back)
             UIManager:show(note)
             UIManager:forceRePaint()
             local done, page = Trapper:dismissableRunInSubprocess(function()
-                local ok, result = pcall(Page.load, address)
-                return ok and result or { error = "Could not read that page" }
+                local function try(target)
+                    local ok, result = pcall(Page.load, target)
+                    return ok and result or { error = "Could not read that page" }
+                end
+                local result = try(address)
+                if typed and result.unreachable then
+                    result = try("http://" .. typed)
+                    if result.unreachable then result = try(WEB_SEARCH:format(url.escape(typed))) end
+                end
+                return result
             end, note)
             UIManager:close(note)
             if not done then return end
             page = page or { error = "Could not read that page" }
-            if page.error then return say(page.error) end
+            if page.error then return self:failed(page, address, typed) end
             if page.book then return self:offer(page) end
-            if not going_back and self.current then table.insert(self.history, self.current) end
-            self.current = { address = page.address, title = page.title ~= "" and page.title or page.address }
-            self:showPage(page)
+            self:remember()
+            self.current = { address = page.address, title = page.title and page.title ~= "" and page.title or page.address,
+                page = page }
+            self:showPage()
         end)
     end)
 end
 
-function Web:showPage(page)
+function Web:failed(page, address, typed)
+    if not page.retry then return say(page.error) end
+    UIManager:show(ConfirmBox:new{
+        text = page.error,
+        ok_text = "Try again",
+        ok_callback = function() self:open(address, typed) end,
+    })
+end
+
+-- Keep the page we are leaving, so that going back is instant and lands on the
+-- same spot. Only the last few keep their text, to save memory.
+function Web:remember()
+    if not self.current then return end
+    if self.viewer then self.current.place = self.viewer.scroller.htmlbox_widget.page_number end
+    table.insert(self.history, self.current)
+    local old = self.history[#self.history - KEPT]
+    if old then old.page = nil end
+end
+
+function Web:showPage()
     local old = self.viewer
-    self.viewer = Viewer:new{ page = page, web = self, title = self.current.title }
+    self.viewer = Viewer:new{ page = self.current.page, web = self, title = self.current.title,
+        place = self.current.place }
     if old then UIManager:close(old) end
     UIManager:show(self.viewer, "full")
 end
 
 function Web:back()
     local last = table.remove(self.history)
-    if last then return self:open(last.address, true) end
+    if last and last.page then
+        self.current = last
+        return self:showPage()
+    elseif last then
+        self.current = nil
+        return self:open(last.address)
+    end
     if self.viewer then UIManager:close(self.viewer) end
     self.viewer, self.current = nil, nil
     if self.stale then
@@ -226,7 +296,15 @@ function Web:download(page)
         UIManager:close(note)
         if not done or not result or not result.book then
             os.remove(part)
-            if done then say(result and result.error or "The download failed") end
+            if done then
+                result = result or { error = "The download failed", retry = true }
+                if result.retry then
+                    UIManager:show(ConfirmBox:new{ text = result.error, ok_text = "Try again",
+                        ok_callback = function() self:download(page) end })
+                else
+                    say(result.error)
+                end
+            end
             return
         end
         local file = Books.freePath(result.book)
